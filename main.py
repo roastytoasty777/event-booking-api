@@ -1,69 +1,72 @@
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Depends
+from database import create_tables, get_session
+from models import Event, EventCreate
+from sqlmodel import Session, select
 
-class Event(BaseModel):
-    title: str
-    city: str
-    capacity: int = Field(gt=0)
 
-events = [
-    {"id": 1, "title": "Python Meetup", "city": "Tunis", "capacity": 3, "booked": 3},
-    {"id": 2, "title": "AI Conference", "city": "Sousse", "capacity": 100, "booked": 10},
-]
-
-def look_event(event_id: int):
-    for e in events:
-        if e["id"] == event_id:
-            return e
-    raise HTTPException(status_code=404, detail="Event not found")
+def get_event_or_404(event_id: int, session: Session = Depends(get_session)):
+    event = session.get(Event, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return event
 
 app = FastAPI()
-
+create_tables()
 
 @app.get("/")
 def hello():
     return {"message": "hello"}
 
 @app.get("/events")
-def list_events(city: str | None = None, has_seats: bool | None = None):
-    res = events
+def list_events(city: str | None = None, has_seats: bool | None = None, session: Session = Depends(get_session)):
+    query = select(Event)
     if city is not None:
-        res = [e for e in res if city == e["city"]]
+        query = query.where(Event.city == city)
     if has_seats is not None:
-        res = [e for e in res if has_seats == (e["capacity"] - e["booked"] > 0)]
-    return res
+        if has_seats:
+            query = query.where(Event.capacity > Event.booked)
+        else:
+            query = query.where(Event.booked >= Event.capacity)
+    return session.exec(query).all()
 
 @app.get("/events/{event_id}")
-def get_event(event_id: int):
-    return look_event(event_id)
+def get_event(event: Event = Depends(get_event_or_404)):
+    return event
+
 
 @app.post("/events", status_code=201)
-def create_event(e: Event):
-    new_id = events[-1]["id"] + 1 if events else 1
-    new_event = {**e.model_dump(), "booked": 0, "id": new_id}
-    events.append(new_event)
+def create_event(e: EventCreate, session: Session = Depends(get_session)):
+    new_event = Event.model_validate(e)
+    session.add(new_event)
+    session.commit()
+    session.refresh(new_event)
     return new_event
 
 @app.delete("/events/{event_id}", status_code=204)
-def delete_event(event_id: int):
-    e = look_event(event_id)
-    if e["booked"] > 0 :
+def delete_event(event: Event = Depends(get_event_or_404), session: Session = Depends(get_session)):
+    if event.booked > 0:
         raise HTTPException(status_code=400, detail="Event has bookings")
-    events.remove(e)
+    session.delete(event)
+    session.commit()
     return
-
+    
+    
 @app.post("/events/{event_id}/book")
-def book_event(event_id: int):
-    e = look_event(event_id)
-    if e["booked"] == e["capacity"]:
+def book_event(event: Event = Depends(get_event_or_404), session: Session = Depends(get_session)):
+    if event.booked >= event.capacity:
         raise HTTPException(status_code=400, detail="Event is full")
-    e["booked"] += 1
-    return e
+    event.booked += 1
+    session.add(event)
+    session.commit()
+    session.refresh(event)
+    return event
 
 @app.post("/events/{event_id}/cancel")
-def cancel_booking(event_id: int):
-    e = look_event(event_id)
-    if e["booked"] == 0:
+def cancel_booking(event: Event = Depends(get_event_or_404), session: Session = Depends(get_session)):
+    if event.booked == 0:
         raise HTTPException(status_code=400, detail="No bookings to cancel")
-    e["booked"] -= 1
-    return e
+    event.booked -= 1
+    session.add(event)
+    session.commit()
+    session.refresh(event)
+    return event
